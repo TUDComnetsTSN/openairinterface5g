@@ -7,6 +7,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include "common/utils/ds/byte_array.h"
 #include "fgs_nas_utils.h"
 #include "fgsm_lib.h"
 
@@ -20,7 +21,8 @@
   IEI_DEF(IEI_MOD_AUTH_QOS_RULES, 0x7A) /* QoS rules 9.11.4.13 */                     \
   IEI_DEF(IEI_MOD_MAPPED_EPS, 0x75) /* Mapped EPS bearer contexts */                  \
   IEI_DEF(IEI_MOD_AUTH_QOS_DESC, 0x79) /* QoS flow descriptions 9.11.4.12 */          \
-  IEI_DEF(IEI_MOD_EXT_CONF_OPT, 0x7B) /* Extended protocol config options */
+  IEI_DEF(IEI_MOD_EXT_CONF_OPT, 0x7B) /* Extended protocol config options */          \
+  IEI_DEF(IEI_MOD_PORT_MGMT_INFO_CONT, 0x74) /* Port management information container 9.11.4.27 */
 
 static const text_info_t mod_iei_text_desc[] = {FOREACH_MOD_IEI(TO_TEXT)};
 
@@ -43,10 +45,14 @@ typedef struct pdu_session_modification_command_msg_s {
   // Extended Protocol Configuration Options (O)
   ext_pP_t ext_pp_ie;
   bool ext_pp_present;
+  // Port management information container (O): a TS 24.539 message for the DS-TT
+  byte_array_t pmic;
+  bool pmic_present;
 } pdu_session_modification_command_msg_t;
 
 int decode_pdu_session_modification_command(pdu_session_modification_command_msg_t *psmc_msg,
                                             uint8_t *buffer,
                                             uint32_t msg_length);
+void free_pdu_session_modification_command(pdu_session_modification_command_msg_t *psmc_msg);
 
 #endif /* PDU_SESSION_MODIFICATION_COMMAND_H_ */

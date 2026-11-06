@@ -7,6 +7,7 @@
  */
 
 #include "nr_nas_msg.h"
+#include "nr_nas_tsn.h"
 #include <netinet/in.h>
 #include "NR_NAS_defs.h"
 #include <openssl/opensslv.h>
@@ -1835,6 +1836,18 @@ static const pdu_session_config_t *get_pdu_session_config(const uicc_t *uicc, in
 }
 
 /**
+ * @brief Return the PDU session config for a PDU session ID, before the network has accepted the PDU session
+ */
+static const pdu_session_config_t *get_pdu_session_config_by_id(const uicc_t *uicc, int id)
+{
+  for (int idx = 0; idx < uicc->n_pdu_sessions; ++idx) {
+    if (uicc->pdu_sessions[idx].id == id)
+      return &uicc->pdu_sessions[idx];
+  }
+  return NULL;
+}
+
+/**
  * @brief Handle PDU Session Establishment Accept and process decoded message
  */
 static void handle_pdu_session_accept(nr_ue_nas_t *nas, uint8_t *pdu_buffer, uint32_t msg_length)
@@ -1938,22 +1951,36 @@ static void send_nas_uplink_data_req(nr_ue_nas_t *nas, const as_nas_info_t *init
   itti_send_msg_to_task(TASK_RRC_NRUE, nas->UE_id, msg);
 }
 
+/**
+ * @brief Build PDU SESSION MODIFICATION COMPLETE, with the DS-TT's port management information container
+ *        if pmic is not NULL (TS 24.501 §6.3.2.3, §8.3.10.3)
+ */
 static void generatePduSessionModificationComplete(nr_ue_nas_t *nas,
                                                    as_nas_info_t *responseMsg,
                                                    uint8_t pdu_session_id,
-                                                   uint8_t pti)
+                                                   uint8_t pti,
+                                                   const byte_array_t *pmic)
 {
   int size = 0;
 
   // Setup PDU session modification complete message
-  uint16_t req_length = 4;
-  uint8_t *req_buffer = malloc_or_fail(req_length);
-  pdu_session_modification_complete_msg pdu_session_mod_complete;
+  pdu_session_modification_complete_msg pdu_session_mod_complete = {0};
   pdu_session_mod_complete.protocoldiscriminator = FGS_SESSION_MANAGEMENT_MESSAGE;
   pdu_session_mod_complete.pdusessionid = pdu_session_id;
   pdu_session_mod_complete.pti = pti;
   pdu_session_mod_complete.pdusessionmodificationcompletemsgtype = FGS_PDU_SESSION_MODIFICATION_COMPLETE;
-  encode_pdu_session_modification_complete(&pdu_session_mod_complete, req_buffer, req_length);
+  if (pmic) {
+    pdu_session_mod_complete.pmic = *pmic;
+    pdu_session_mod_complete.pmic_present = true;
+  }
+  const uint32_t max_length = get_len_pdu_session_modification_complete(&pdu_session_mod_complete);
+  uint8_t *req_buffer = malloc_or_fail(max_length);
+  const int req_length = encode_pdu_session_modification_complete(&pdu_session_mod_complete, req_buffer, max_length);
+  if (req_length < 0 || req_length > UINT16_MAX) {
+    LOG_E(NAS, "encode_pdu_session_modification_complete failure\n");
+    free(req_buffer);
+    return;
+  }
 
   nas_stream_cipher_t stream_cipher = {0};
   uint8_t mac[NAS_INTEGRITY_SIZE];
@@ -2068,6 +2095,7 @@ static void handle_pdu_session_modification_command(nr_ue_nas_t *nas, uint8_t *p
   uint32_t msg_body_len = iei_len - decoded;
   if (decode_pdu_session_modification_command(&msg, pdu_buffer + size, msg_body_len) < 0) {
     LOG_E(NAS, "decode_pdu_session_modification_command failure\n");
+    free_pdu_session_modification_command(&msg);
     return;
   }
 
@@ -2189,9 +2217,25 @@ static void handle_pdu_session_modification_command(nr_ue_nas_t *nas, uint8_t *p
     LOG_I(NAS, "PDU session %d: 5GSM cause: 0x%02x\n", sm_header.pdu_session_id, msg.cause);
   }
 
+  /* Forward the port management information container to the DS-TT, return its answer (TS 24.501 §6.3.2.3) */
+  byte_array_t pmic_complete = {0};
+  if (msg.pmic_present) {
+    const manage_port_command_msg_t *port_command = nr_nas_tsn_hold_port_command(nas, sm_header.pdu_session_id, &msg.pmic);
+    if (port_command && !dstt_manage_port(nas, sm_header.pdu_session_id, port_command, &pmic_complete))
+      LOG_W(NAS, "[TSN]: PDU session %d: no MANAGE PORT COMPLETE from the DS-TT\n", sm_header.pdu_session_id);
+  }
+  free_pdu_session_modification_command(&msg);
+
   // Send PDU Session Modification Complete response
   as_nas_info_t response_msg = {0};
-  generatePduSessionModificationComplete(nas, &response_msg, sm_header.pdu_session_id, sm_header.pti);
+  generatePduSessionModificationComplete(nas,
+                                         &response_msg,
+                                         sm_header.pdu_session_id,
+                                         sm_header.pti,
+                                         pmic_complete.len > 0 ? &pmic_complete : NULL);
+  free_byte_array(pmic_complete);
+  if (response_msg.length == 0)
+    return;
   send_nas_uplink_data_req(nas, &response_msg);
   LOG_I(NAS, "Send NAS_UPLINK_DATA_REQ message(PduSessionModificationComplete)\n");
 }
@@ -2287,16 +2331,39 @@ static void generatePduSessionEstablishRequest(nr_ue_nas_t *nas, as_nas_info_t *
   int size = 0;
 
   // setup pdu session establishment request
-  uint16_t req_length = 7;
-  uint8_t *req_buffer = malloc(req_length);
-  pdu_session_establishment_request_msg pdu_session_establish;
+  pdu_session_establishment_request_msg pdu_session_establish = {0};
   pdu_session_establish.protocoldiscriminator = FGS_SESSION_MANAGEMENT_MESSAGE;
   pdu_session_establish.pdusessionid = pdu_req->pdusession_id;
   pdu_session_establish.pti = 1;
   pdu_session_establish.pdusessionestblishmsgtype = FGS_PDU_SESSION_ESTABLISHMENT_REQ;
   pdu_session_establish.maxdatarate = 0xffff;
   pdu_session_establish.pdusessiontype = pdu_req->pdusession_type;
-  encode_pdu_session_establishment_request(&pdu_session_establish, req_buffer);
+
+  /* For a PDU session with a DS-TT, set TPMIC and include the DS-TT MAC address and its PMIC (TS 24.501 §6.4.1.2) */
+  const bool valid_psi = pdu_req->pdusession_id > 0 && pdu_req->pdusession_id < MAX_NUM_PSI;
+  nr_nas_tsn_reset_session(nas, pdu_req->pdusession_id);
+  const pdu_session_config_t *pdu = nas->uicc ? get_pdu_session_config_by_id(nas->uicc, pdu_req->pdusession_id) : NULL;
+  dstt_establishment_info_t dstt = {0};
+  const bool has_dstt = valid_psi && pdu && dstt_get_establishment_info(nas, pdu, &dstt);
+  if (has_dstt) {
+    pdu_session_establish.fgsm_capability = FGSM_CAPABILITY_TPMIC;
+    pdu_session_establish.fgsm_capability_present = true;
+    memcpy(pdu_session_establish.dstt_mac, dstt.mac, sizeof(pdu_session_establish.dstt_mac));
+    pdu_session_establish.dstt_mac_present = true;
+    pdu_session_establish.pmic = dstt.pmic;
+    pdu_session_establish.pmic_present = true;
+  }
+  const uint32_t max_length = get_len_pdu_session_establishment_request(&pdu_session_establish);
+  uint8_t *req_buffer = malloc_or_fail(max_length);
+  const int req_length = encode_pdu_session_establishment_request(&pdu_session_establish, req_buffer, max_length);
+  free_byte_array(dstt.pmic);
+  if (req_length < 0 || req_length > UINT16_MAX) {
+    LOG_E(NAS, "encode_pdu_session_establishment_request failure\n");
+    free(req_buffer);
+    return;
+  }
+  if (has_dstt)
+    nas->pdu_tsn[pdu_req->pdusession_id].tpmic = true; // TPMIC is on its way
 
   nas_stream_cipher_t stream_cipher;
   uint8_t mac[NAS_INTEGRITY_SIZE];

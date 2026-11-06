@@ -30,6 +30,7 @@
     {"nssai_sd",  "NSSAI slice differentiator\n", .defintval=0xffffff, .type=TYPE_UINT32, .chkPptr=&(checkedparam_t){.s2 = {config_check_intrange, {0, 0xffffff}}}}, \
     {"dnn",       "PDU session DNN (APN)\n",      .defstrval="oai",    .type=TYPE_STRING, .chkPptr=&(checkedparam_t){.s4 = {config_check_dnn}}}, \
     {"ifname",    "interface name\n",             .defstrval=NULL,     .type=TYPE_STRING, .chkPptr=&(checkedparam_t){.s4 = {config_check_ifname}}}, \
+    {"tpmic",     "DS-TT behind this Ethernet PDU session: set TPMIC and run port management (0/1)\n", .paramflags=PARAMFLAG_BOOL, .defintval=0, .type=TYPE_INT}, \
 }
 // clang-format on
 
@@ -106,6 +107,7 @@ int get_pdu_session_configs(const char *uiccName, pdu_session_config_t *configs,
     char **strptr = gpd(p, npsp, "ifname")->strptr;
     if (strptr)
       pdu->ifname = *strptr;
+    pdu->tpmic = *gpd(p, npsp, "tpmic")->iptr;
   }
 
   return num;

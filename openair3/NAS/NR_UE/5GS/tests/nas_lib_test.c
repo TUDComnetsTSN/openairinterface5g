@@ -17,7 +17,13 @@
 #include "FGSNASSecurityModeReject.h"
 #include "fgmm_authentication_reject.h"
 #include "fgmm_configuration_update_command.h"
+#include "PduSessionEstablishRequest.h"
+#include "PduSessionEstablishmentAccept.h"
+#include "PduSessionModificationCommand.h"
+#include "PduSessionModificationComplete.h"
+#include "PortManagementInformationContainer.h"
 #include "nr_nas_msg.h"
+#include "nr_nas_tsn.h"
 
 configmodule_interface_t *uniqCfg = NULL;
 
@@ -679,6 +685,289 @@ static void test_configuration_update_command(void)
   free_fgmm_configuration_update_command(&orig);
 }
 
+/** @brief Test the port management information container (TS 24.501 §9.11.4.27) at the UE: MANAGE PORT COMMAND
+ *         decoding (TS 24.539 §8.1.1, §9.2, §9.15), MANAGE PORT COMPLETE encoding (§8.2.1, §9.3 to §9.5), the PMIC in
+ *         PDU SESSION ESTABLISHMENT REQUEST, MODIFICATION COMMAND and MODIFICATION COMPLETE, and the two DS-TT seams. */
+static void test_manage_port_command(void)
+{
+  // DS-TT PMIC: MANAGE PORT COMMAND, Set PTP instance list (00E9H) and Set 8000H "MOCK"
+  uint8_t command[] = {0x01, 0x00, 0x37, // MANAGE PORT COMMAND, port management list length 55
+                       0x03, 0x00, 0xe9, 0x00, 0x29, // Set, PTP instance list, value length 41
+                       0x00, 0x27, 0x00, 0x01, // PTP instance length 39, PTP instance ID 1
+                       0x00, 0x01, 0x01, 0x01, // PTP profile = IEEE 802.1AS
+                       0x00, 0x06, 0x08, 0x02, 0x00, 0x5e, 0xff, 0xfe, 0x00, 0x00, 0x01, // defaultDS.clockIdentity
+                       0x00, 0x0c, 0x04, 0x00, 0x00, 0x00, 0x01, // defaultDS.domainNumber = 1
+                       0x00, 0x0d, 0x04, 0x00, 0x00, 0x01, 0x00, // defaultDS.sdoId = 0x100
+                       0x00, 0x0e, 0x01, 0x01, // defaultDS.instanceEnable = TRUE
+                       0x00, 0x21, 0x01, 0x01, // portDS.ptpPortEnabled = TRUE
+                       0x03, 0x80, 0x00, 0x00, 0x04, 0x4d, 0x4f, 0x43, 0x4b}; // Set, 8000H, "MOCK"
+  // DS-TT answer: MANAGE PORT COMPLETE, port update result IE echoing both Set operations
+  uint8_t complete[] = {0x02, 0x72, 0x00, 0x35, 0x02, 0x00, 0xe9, 0x29, 0x00, 0x27, 0x00, 0x01, 0x00, 0x01, 0x01,
+                        0x01, 0x00, 0x06, 0x08, 0x02, 0x00, 0x5e, 0xff, 0xfe, 0x00, 0x00, 0x01, 0x00, 0x0c, 0x04,
+                        0x00, 0x00, 0x00, 0x01, 0x00, 0x0d, 0x04, 0x00, 0x00, 0x01, 0x00, 0x00, 0x0e, 0x01, 0x01,
+                        0x00, 0x21, 0x01, 0x01, 0x80, 0x00, 0x04, 0x4d, 0x4f, 0x43, 0x4b, 0x00};
+  // DS-TT capability: PORT MANAGEMENT CAPABILITY listing 00E9H and 8000H
+  uint8_t capability[] = {0x06, 0x00, 0x04, 0x00, 0xe9, 0x80, 0x00};
+  uint8_t ds_tt_mac[] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x38};
+  AssertFatal(sizeof(command) == 58 && sizeof(complete) == 57, "test vectors of the wrong size\n");
+  const uint8_t *set_ptp_instance_list = &command[3]; // the Set operation on 00E9H, 46 octets
+  const uint8_t *ptp_instance_list = &command[8]; // its value, 41 octets
+
+  uint8_t ptp_profile[] = {0x01};
+  uint8_t clock_identity[] = {0x02, 0x00, 0x5e, 0xff, 0xfe, 0x00, 0x00, 0x01};
+  uint8_t domain_number[] = {0x00, 0x00, 0x00, 0x01};
+  uint8_t sdo_id[] = {0x00, 0x00, 0x01, 0x00};
+  uint8_t enabled[] = {0x01};
+  uint8_t marker[] = {0x4d, 0x4f, 0x43, 0x4b};
+  ptp_instance_param_t params[] = {{PTP_PARAM_PTP_PROFILE, {sizeof(ptp_profile), ptp_profile}},
+                                   {PTP_PARAM_CLOCK_IDENTITY, {sizeof(clock_identity), clock_identity}},
+                                   {PTP_PARAM_DOMAIN_NUMBER, {sizeof(domain_number), domain_number}},
+                                   {PTP_PARAM_SDO_ID, {sizeof(sdo_id), sdo_id}},
+                                   {PTP_PARAM_INSTANCE_ENABLE, {sizeof(enabled), enabled}},
+                                   {PTP_PARAM_PTP_PORT_ENABLED, {sizeof(enabled), enabled}}};
+  ptp_instance_t instance = {.id = 1, .num_params = sizeofArray(params), .params = params};
+  pms_operation_t ops[] = {{.code = PMS_OP_SET_PARAMETER,
+                            .name = PMS_PARAM_PTP_INSTANCE_LIST,
+                            .value = {.len = 41, .buf = &command[8]},
+                            .num_instances = 1,
+                            .instances = &instance},
+                           {.code = PMS_OP_SET_PARAMETER, .name = 0x8000, .value = {sizeof(marker), marker}}};
+  manage_port_command_msg_t orig = {.num_ops = sizeofArray(ops), .ops = ops};
+
+  // Decode the MANAGE PORT COMMAND
+  manage_port_command_msg_t dec = {0};
+  int decoded = decode_manage_port_command(&dec, command, sizeof(command));
+  AssertFatal(decoded == sizeof(command), "decode_manage_port_command() failed: %d != %zu\n", decoded, sizeof(command));
+  AssertFatal(eq_manage_port_command(&orig, &dec),
+              "test_manage_port_command() failed: original and decoded messages do not match\n");
+  const ptp_instance_param_t *sdo = get_ptp_instance_param(&dec.ops[0].instances[0], PTP_PARAM_SDO_ID);
+  AssertFatal(sdo && sdo->value.len == 4 && ((sdo->value.buf[2] << 8) | sdo->value.buf[3]) == 0x100,
+              "sdoId not decoded as 0x100\n");
+  free_manage_port_command(&dec);
+
+  // Malformed MANAGE PORT COMMANDs are ignored as a whole, nothing decoded (TS 24.539 §7.2.1, §7.3, §7.4)
+  uint8_t bad[sizeof(command)];
+  AssertFatal(decode_manage_port_command(&dec, command, 0) < 0 && dec.num_ops == 0, "empty container not ignored\n");
+  memcpy(bad, command, sizeof(command));
+  bad[0] = 0x02; // MANAGE PORT COMPLETE is not a command
+  AssertFatal(decode_manage_port_command(&dec, bad, sizeof(bad)) < 0 && dec.num_ops == 0, "wrong message type not ignored\n");
+  memcpy(bad, command, sizeof(command));
+  bad[2] = 0x38; // port management list length one more than the octets present
+  AssertFatal(decode_manage_port_command(&dec, bad, sizeof(bad)) < 0 && dec.num_ops == 0, "list length +1 not ignored\n");
+  memcpy(bad, command, sizeof(command));
+  bad[9] = 0x28; // PTP instance length overruns the port parameter value
+  AssertFatal(decode_manage_port_command(&dec, bad, sizeof(bad)) < 0 && dec.num_ops == 0, "PTP instance overrun not ignored\n");
+  memcpy(bad, command, sizeof(command));
+  bad[18] = 0x09; // defaultDS.clockIdentity with length 9
+  AssertFatal(decode_manage_port_command(&dec, bad, sizeof(bad)) < 0 && dec.num_ops == 0, "clockIdentity length 9 not ignored\n");
+
+  // A Set on an empty PTP instance list decodes without instances (TS 24.539 §9.15: 3 octets minimum)
+  uint8_t empty_list[] = {0x01, 0x00, 0x05, 0x03, 0x00, 0xe9, 0x00, 0x00};
+  decoded = decode_manage_port_command(&dec, empty_list, sizeof(empty_list));
+  AssertFatal(decoded == sizeof(empty_list) && dec.num_ops == 1 && dec.ops[0].num_instances == 0, "empty PTP instance list\n");
+  free_manage_port_command(&dec);
+
+  // MANAGE PORT COMPLETE with an error entry (TS 24.539 §9.5): 2-octet IE length, 1-octet value length and cause
+  manage_port_complete_msg_t answer = {
+      .num_updates = 1,
+      .updates = (port_param_update_t[]){{.name = 0x8000, .value = {sizeof(marker), marker}}},
+      .num_update_errors = 1,
+      .update_errors = (port_param_error_t[]){{.name = 0x0001, .cause = PMS_CAUSE_PARAMETER_NOT_SUPPORTED}},
+  };
+  uint8_t answer_enc[] = {0x02, 0x72, 0x00, 0x0c, 0x01, 0x80, 0x00, 0x04, 0x4d, 0x4f, 0x43, 0x4b, 0x01, 0x00, 0x01, 0x01};
+  uint8_t buf[512] = {0};
+  AssertFatal(get_len_manage_port_complete(&answer) == sizeof(answer_enc), "get_len_manage_port_complete() mismatch\n");
+  int encoded = encode_manage_port_complete(&answer, buf, sizeof(buf));
+  AssertFatal(encoded == sizeof(answer_enc), "encode_manage_port_complete() failed: %d != %zu\n", encoded, sizeof(answer_enc));
+  AssertFatal(memcmp(buf, answer_enc, encoded) == 0, "MANAGE PORT COMPLETE encoding mismatch!\n");
+  AssertFatal(encode_manage_port_complete(&answer, buf, sizeof(answer_enc) - 1) < 0, "short buffer not refused\n");
+  // A 256-octet value goes to the extended port update contents; the IE length covers them (TS 24.539 §9.5)
+  uint8_t value_256[256] = {0};
+  manage_port_complete_msg_t answer_ext = {
+      .num_updates = 1,
+      .updates = (port_param_update_t[]){{.name = 0x8001, .value = {sizeof(value_256), value_256}}}};
+  uint8_t answer_ext_head[] = {0x02, 0x72, 0x01, 0x08, 0x00, 0x00, 0x01, 0x04, 0x80, 0x01, 0x01, 0x00};
+  AssertFatal(get_len_manage_port_complete(&answer_ext) == sizeof(answer_ext_head) + sizeof(value_256), "extended length\n");
+  encoded = encode_manage_port_complete(&answer_ext, buf, sizeof(buf));
+  AssertFatal(encoded == sizeof(answer_ext_head) + sizeof(value_256), "extended port update length %d\n", encoded);
+  AssertFatal(memcmp(buf, answer_ext_head, sizeof(answer_ext_head)) == 0, "extended port update encoding mismatch!\n");
+
+  // Seam dstt_get_establishment_info(): DS-TT MAC and PORT MANAGEMENT CAPABILITY, only for an Ethernet session with the flag on
+  nr_ue_nas_t *nas = calloc_or_fail(1, sizeof(*nas));
+  pdu_session_config_t pdu = {.id = 2, .type = PDU_SESSION_TYPE_ETHER, .tpmic = true};
+  dstt_establishment_info_t info = {0};
+  AssertFatal(dstt_get_establishment_info(nas, &pdu, &info), "dstt_get_establishment_info() failed\n");
+  AssertFatal(memcmp(info.mac, ds_tt_mac, sizeof(ds_tt_mac)) == 0, "DS-TT MAC mismatch!\n");
+  AssertFatal(info.pmic.len == sizeof(capability) && memcmp(info.pmic.buf, capability, sizeof(capability)) == 0,
+              "PORT MANAGEMENT CAPABILITY encoding mismatch!\n");
+  dstt_establishment_info_t none = {0};
+  pdu_session_config_t pdu_off = pdu;
+  pdu_off.tpmic = false;
+  AssertFatal(!dstt_get_establishment_info(nas, &pdu_off, &none) && none.pmic.len == 0, "DS-TT info with the flag off\n");
+  pdu_session_config_t pdu_ipv4 = pdu;
+  pdu_ipv4.type = PDU_SESSION_TYPE_IPV4;
+  AssertFatal(!dstt_get_establishment_info(nas, &pdu_ipv4, &none) && none.pmic.len == 0, "DS-TT info on an IPv4 session\n");
+
+  // PDU SESSION ESTABLISHMENT REQUEST with 5GSM capability (TPMIC), DS-TT MAC and PMIC (TS 24.501 Table 8.3.1.1.1)
+  pdu_session_establishment_request_msg req = {
+      .protocoldiscriminator = FGS_SESSION_MANAGEMENT_MESSAGE,
+      .pdusessionid = 2,
+      .pti = 1,
+      .pdusessionestblishmsgtype = FGS_PDU_SESSION_ESTABLISHMENT_REQ,
+      .maxdatarate = 0xffff,
+      .pdusessiontype = 0x90 | PDU_SESSION_TYPE_ETHER,
+      .fgsm_capability = FGSM_CAPABILITY_TPMIC,
+      .fgsm_capability_present = true,
+      .dstt_mac_present = true,
+      .pmic = info.pmic,
+      .pmic_present = true,
+  };
+  memcpy(req.dstt_mac, info.mac, sizeof(req.dstt_mac));
+  uint8_t req_enc[] = {0x2e, 0x02, 0x01, 0xc1, 0xff, 0xff, 0x95, // header, max data rate, PDU session type Ethernet
+                       0x28, 0x01, 0x80, // 5GSM capability, TPMIC = 1
+                       0x6e, 0x06, 0x02, 0x00, 0x00, 0x00, 0x00, 0x38, // DS-TT Ethernet port MAC address
+                       0x74, 0x00, 0x07, 0x06, 0x00, 0x04, 0x00, 0xe9, 0x80, 0x00}; // PMIC
+  memset(buf, 0, sizeof(buf));
+  AssertFatal(get_len_pdu_session_establishment_request(&req) == sizeof(req_enc), "get_len_pdu_session_establishment_request()\n");
+  encoded = encode_pdu_session_establishment_request(&req, buf, sizeof(buf));
+  AssertFatal(encoded == sizeof(req_enc),
+              "encode_pdu_session_establishment_request() failed: %d != %zu\n",
+              encoded,
+              sizeof(req_enc));
+  AssertFatal(memcmp(buf, req_enc, encoded) == 0, "PDU SESSION ESTABLISHMENT REQUEST encoding mismatch!\n");
+  AssertFatal(encode_pdu_session_establishment_request(&req, buf, sizeof(req_enc) - 1) < 0, "short buffer not refused\n");
+  req.pmic.len = 4; // TLV-E 8-65538 in this message: 5 octets of contents at least
+  AssertFatal(encode_pdu_session_establishment_request(&req, buf, sizeof(buf)) < 0, "4-octet PMIC not refused\n");
+  free_byte_array(info.pmic);
+
+  // PDU SESSION MODIFICATION COMMAND body: PMIC 0x74, then an unknown TLV IE (1F) that is skipped (TS 24.501 §7.6.1)
+  uint8_t mod_cmd[3 + sizeof(command) + 3] = {0x74, 0x00, 0x3a};
+  memcpy(&mod_cmd[3], command, sizeof(command));
+  memcpy(&mod_cmd[3 + sizeof(command)], (uint8_t[]){0x1f, 0x01, 0x00}, 3);
+  pdu_session_modification_command_msg_t psmc = {0};
+  decoded = decode_pdu_session_modification_command(&psmc, mod_cmd, sizeof(mod_cmd));
+  AssertFatal(decoded == sizeof(mod_cmd),
+              "decode_pdu_session_modification_command() failed: %d != %zu\n",
+              decoded,
+              sizeof(mod_cmd));
+  AssertFatal(psmc.pmic_present && psmc.pmic.len == sizeof(command) && memcmp(psmc.pmic.buf, command, sizeof(command)) == 0,
+              "PMIC in PDU SESSION MODIFICATION COMMAND mismatch!\n");
+  // An empty PMIC is syntactically incorrect and treated as not present (TS 24.501 §7.7.1)
+  pdu_session_modification_command_msg_t psmc_empty = {0};
+  uint8_t mod_cmd_empty[] = {0x74, 0x00, 0x00};
+  decoded = decode_pdu_session_modification_command(&psmc_empty, mod_cmd_empty, sizeof(mod_cmd_empty));
+  AssertFatal(decoded == sizeof(mod_cmd_empty) && !psmc_empty.pmic_present, "empty PMIC not treated as absent\n");
+  // A PMIC longer than the message is treated as not present, the IEs before it are kept (TS 24.501 §7.7.1)
+  uint8_t mod_cmd_trunc[2 + 3 + sizeof(command) - 1] = {0x59, 0x1a, 0x74, 0x00, 0x3a};
+  memcpy(&mod_cmd_trunc[5], command, sizeof(command) - 1);
+  pdu_session_modification_command_msg_t psmc_trunc = {0};
+  decoded = decode_pdu_session_modification_command(&psmc_trunc, mod_cmd_trunc, sizeof(mod_cmd_trunc));
+  AssertFatal(decoded == sizeof(mod_cmd_trunc) && !psmc_trunc.pmic_present && psmc_trunc.cause_present && psmc_trunc.cause == 0x1a,
+              "truncated PMIC not treated as absent\n");
+  free_pdu_session_modification_command(&psmc_trunc);
+  // A repeated IE: only the first counts, and decoding advances by each IE's own length (TS 24.501 §7.6.3)
+  uint8_t mod_cmd_rep[] = {0x7b, 0x00, 0x01, 0xaa, 0x7b, 0x00, 0x02, 0xbb, 0xcc, 0x59, 0x1a};
+  pdu_session_modification_command_msg_t psmc_rep = {0};
+  decoded = decode_pdu_session_modification_command(&psmc_rep, mod_cmd_rep, sizeof(mod_cmd_rep));
+  AssertFatal(decoded == sizeof(mod_cmd_rep) && psmc_rep.ext_pp_present && psmc_rep.ext_pp_ie.length == 1 && psmc_rep.cause_present,
+              "repeated extended protocol configuration options\n");
+
+  // Hold the decoded set for PDU session 2 (TPMIC set), refuse a malformed one without touching what is held
+  nas->pdu_tsn[2].tpmic = true;
+  const manage_port_command_msg_t *held = nr_nas_tsn_hold_port_command(nas, 2, &psmc.pmic);
+  AssertFatal(held && held == nas->pdu_tsn[2].port_command && eq_manage_port_command(&orig, held),
+              "nr_nas_tsn_hold_port_command() failed\n");
+  memcpy(bad, command, sizeof(command));
+  bad[2] = 0x38;
+  byte_array_t bad_pmic = {.len = sizeof(bad), .buf = bad};
+  AssertFatal(!nr_nas_tsn_hold_port_command(nas, 2, &bad_pmic) && eq_manage_port_command(&orig, nas->pdu_tsn[2].port_command),
+              "malformed PMIC changed the held set\n");
+  AssertFatal(!nr_nas_tsn_hold_port_command(nas, 3, &psmc.pmic) && !nas->pdu_tsn[3].port_command,
+              "PMIC held for a PDU session without TPMIC\n");
+  free_pdu_session_modification_command(&psmc);
+
+  // Seam dstt_manage_port(): MANAGE PORT COMPLETE echoing the held set
+  byte_array_t pmic_complete = {0};
+  AssertFatal(dstt_manage_port(nas, 2, held, &pmic_complete), "dstt_manage_port() failed\n");
+  AssertFatal(pmic_complete.len == sizeof(complete) && memcmp(pmic_complete.buf, complete, sizeof(complete)) == 0,
+              "MANAGE PORT COMPLETE from dstt_manage_port() mismatch!\n");
+
+  // Get capabilities, Read 00E9H (set in the same command), Read 0001H (not supported), Read 8000H (no value), Set 00E9H:
+  // answered in the port management capability, port status and port update result IEs (TS 24.539 §5.2.1.3 a) b) d))
+  uint8_t read_cmd[3 + 1 + 3 * 3 + 46] = {0x01, 0x00, 0x38, 0x01, 0x02, 0x00, 0xe9, 0x02, 0x00, 0x01, 0x02, 0x80, 0x00};
+  memcpy(&read_cmd[13], set_ptp_instance_list, 46);
+  uint8_t read_complete[1 + 7 + 3 + 53 + 3 + 46] = {0x02,
+                                                    0x70,
+                                                    0x00,
+                                                    0x04,
+                                                    0x00,
+                                                    0xe9,
+                                                    0x80,
+                                                    0x00, // capability
+                                                    0x71,
+                                                    0x00,
+                                                    0x35,
+                                                    0x01,
+                                                    0x00,
+                                                    0xe9,
+                                                    0x00,
+                                                    0x29}; // port status
+  memcpy(&read_complete[16], ptp_instance_list, 41);
+  memcpy(&read_complete[57], (uint8_t[]){0x02, 0x00, 0x01, 0x01, 0x80, 0x00, 0x03}, 7); // not supported, unavailable
+  memcpy(&read_complete[64], (uint8_t[]){0x72, 0x00, 0x2e, 0x01, 0x00, 0xe9, 0x29}, 7); // port update result
+  memcpy(&read_complete[71], ptp_instance_list, 41);
+  read_complete[112] = 0x00;
+  AssertFatal(decode_manage_port_command(&dec, read_cmd, sizeof(read_cmd)) == sizeof(read_cmd) && dec.num_ops == 5,
+              "read command\n");
+  byte_array_t read_answer = {0};
+  AssertFatal(dstt_manage_port(nas, 2, &dec, &read_answer), "dstt_manage_port() failed on Get capabilities and Read\n");
+  AssertFatal(read_answer.len == sizeof(read_complete) && memcmp(read_answer.buf, read_complete, sizeof(read_complete)) == 0,
+              "MANAGE PORT COMPLETE with capability and port status mismatch!\n");
+  free_byte_array(read_answer);
+  free_manage_port_command(&dec);
+
+  // A command beyond the old UE limits (10 operations) is decoded and answered whole, here with 10 errors (cause 01H)
+  uint8_t many[3 + 10 * 6] = {0x01, 0x00, 10 * 6};
+  uint8_t many_complete[4 + 2 + 10 * 3] = {0x02, 0x72, 0x00, 2 + 10 * 3, 0x00, 10};
+  for (int i = 0; i < 10; i++) {
+    memcpy(&many[3 + 6 * i], (uint8_t[]){PMS_OP_SET_PARAMETER, 0x80, 0x01 + i, 0x00, 0x01, 0x00}, 6);
+    memcpy(&many_complete[6 + 3 * i], (uint8_t[]){0x80, 0x01 + i, PMS_CAUSE_PARAMETER_NOT_SUPPORTED}, 3);
+  }
+  AssertFatal(decode_manage_port_command(&dec, many, sizeof(many)) == sizeof(many) && dec.num_ops == 10, "10 operations\n");
+  byte_array_t many_answer = {0};
+  AssertFatal(dstt_manage_port(nas, 2, &dec, &many_answer), "dstt_manage_port() failed on 10 operations\n");
+  AssertFatal(many_answer.len == sizeof(many_complete) && memcmp(many_answer.buf, many_complete, sizeof(many_complete)) == 0,
+              "MANAGE PORT COMPLETE for 10 operations mismatch!\n");
+  free_byte_array(many_answer);
+  free_manage_port_command(&dec);
+
+  // PDU SESSION MODIFICATION COMPLETE with PMIC 0x74 (TS 24.501 Table 8.3.10.1.1)
+  pdu_session_modification_complete_msg mod_complete = {
+      .protocoldiscriminator = FGS_SESSION_MANAGEMENT_MESSAGE,
+      .pdusessionid = 2,
+      .pti = 0,
+      .pdusessionmodificationcompletemsgtype = FGS_PDU_SESSION_MODIFICATION_COMPLETE,
+      .pmic = pmic_complete,
+      .pmic_present = true,
+  };
+  uint8_t mod_complete_enc[4 + 3 + sizeof(complete)] = {0x2e, 0x02, 0x00, 0xcc, 0x74, 0x00, 0x39};
+  memcpy(&mod_complete_enc[7], complete, sizeof(complete));
+  memset(buf, 0, sizeof(buf));
+  AssertFatal(get_len_pdu_session_modification_complete(&mod_complete) == sizeof(mod_complete_enc),
+              "get_len_pdu_session_modification_complete()\n");
+  encoded = encode_pdu_session_modification_complete(&mod_complete, buf, sizeof(buf));
+  AssertFatal(encoded == sizeof(mod_complete_enc), "encode_pdu_session_modification_complete() failed: %d\n", encoded);
+  AssertFatal(memcmp(buf, mod_complete_enc, encoded) == 0, "PDU SESSION MODIFICATION COMPLETE encoding mismatch!\n");
+  AssertFatal(encode_pdu_session_modification_complete(&mod_complete, buf, sizeof(mod_complete_enc) - 1) < 0,
+              "short buffer not refused\n");
+
+  // Reset drops the held set and TPMIC (establishment or release of the PDU session)
+  free_byte_array(pmic_complete);
+  nr_nas_tsn_reset_session(nas, 2);
+  AssertFatal(!nas->pdu_tsn[2].port_command && !nas->pdu_tsn[2].tpmic, "nr_nas_tsn_reset_session() failed\n");
+  free(nas);
+}
+
 int main()
 {
   // Initialize logging system
@@ -696,5 +985,6 @@ int main()
   test_security_mode_reject();
   test_msg_headers();
   test_configuration_update_command();
+  test_manage_port_command();
   return 0;
 }

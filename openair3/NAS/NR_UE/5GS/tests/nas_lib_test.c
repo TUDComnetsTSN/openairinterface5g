@@ -17,6 +17,7 @@
 #include "FGSNASSecurityModeReject.h"
 #include "fgmm_authentication_reject.h"
 #include "fgmm_configuration_update_command.h"
+#include "PduSessionModificationCommand.h"
 #include "nr_nas_msg.h"
 
 configmodule_interface_t *uniqCfg = NULL;
@@ -679,6 +680,38 @@ static void test_configuration_update_command(void)
   free_fgmm_configuration_update_command(&orig);
 }
 
+/** @brief Test PDU SESSION MODIFICATION COMMAND decoding (TS 24.501 §8.3.9) of IEs whose lengths do not fit */
+static void test_pdu_session_modification_command(void)
+{
+  // QoS rules IE with one "delete existing QoS rule" (QRI 1, length 1, operation code 010), then 5GSM cause
+  uint8_t rules[] = {0x7a, 0x00, 0x04, 0x01, 0x00, 0x01, 0x40, 0x59, 0x1a};
+  pdu_session_modification_command_msg_t msg = {0};
+  int decoded = decode_pdu_session_modification_command(&msg, rules, sizeof(rules));
+  AssertFatal(decoded == sizeof(rules), "decode_pdu_session_modification_command() failed: %d\n", decoded);
+  AssertFatal(msg.qos_rules_present && msg.qos_rules.num_rules == 1 && msg.qos_rules.rule[0].id == 1
+                  && msg.qos_rules.rule[0].oc == ROC_DELETE_QOS_RULE && msg.cause_present && msg.cause == 0x1a,
+              "test_pdu_session_modification_command() failed: QoS rules or cause mismatch\n");
+
+  // A QoS rule of length 0xFFFF in a 4-octet IE: the IE is ignored (TS 24.501 §7.7.1), decoding resumes after it
+  uint8_t long_rule[] = {0x7a, 0x00, 0x04, 0x01, 0xff, 0xff, 0x40, 0x59, 0x1a};
+  pdu_session_modification_command_msg_t msg_long = {0};
+  decoded = decode_pdu_session_modification_command(&msg_long, long_rule, sizeof(long_rule));
+  AssertFatal(decoded == sizeof(long_rule) && !msg_long.qos_rules_present && msg_long.cause_present && msg_long.cause == 0x1a,
+              "QoS rule longer than its IE not ignored\n");
+
+  // A QoS rules IE longer than the message is refused
+  pdu_session_modification_command_msg_t msg_trunc = {0};
+  AssertFatal(decode_pdu_session_modification_command(&msg_trunc, rules, 6) < 0, "truncated QoS rules IE accepted\n");
+
+  // A repeated QoS rules IE: only the first is decoded (TS 24.501 §7.6.3)
+  uint8_t repeated[] = {0x7a, 0x00, 0x04, 0x01, 0x00, 0x01, 0x40, 0x7a, 0x00, 0x04, 0x02, 0x00, 0x01, 0x40};
+  pdu_session_modification_command_msg_t msg_rep = {0};
+  decoded = decode_pdu_session_modification_command(&msg_rep, repeated, sizeof(repeated));
+  AssertFatal(decoded == sizeof(repeated) && msg_rep.qos_rules.num_rules == 1 && msg_rep.qos_rules.rule[0].id == 1
+                  && msg_rep.qos_rules.length == 4,
+              "repeated QoS rules IE\n");
+}
+
 int main()
 {
   // Initialize logging system
@@ -696,5 +729,6 @@ int main()
   test_security_mode_reject();
   test_msg_headers();
   test_configuration_update_command();
+  test_pdu_session_modification_command();
   return 0;
 }

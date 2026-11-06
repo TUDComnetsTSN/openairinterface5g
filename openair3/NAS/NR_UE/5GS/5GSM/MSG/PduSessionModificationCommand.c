@@ -14,6 +14,50 @@
 #define TLV_E_LENGTH_SIZE 2
 /* QoS rule: identifier and 2-octet length, then at least the octet with the rule operation code (TS 24.501 §9.11.4.13) */
 #define QOS_RULE_HEADER_LEN 3
+/* Session-AMBR contents, an IE of 8 octets: DL unit, DL rate, UL unit, UL rate (TS 24.501 §9.11.4.14) */
+#define SESSION_AMBR_CONTENTS_LEN 6
+
+/**
+ * @brief Decode the Session-AMBR IE (9.11.4.14 of 3GPP TS 24.501) that starts after its IEI at *cur, and leave *cur
+ *        at the end of the IE
+ * @return 0, or -1 if the IE runs past the end of the message
+ */
+static int decode_mod_session_ambr(pdu_session_modification_command_msg_t *psmc_msg, uint8_t **cur, const uint8_t *end)
+{
+  uint8_t *curPtr = *cur;
+  if (curPtr >= end || *curPtr >= end - curPtr) {
+    LOG_W(NAS, "PDU SESSION MODIFICATION COMMAND - Session-AMBR IE truncated\n");
+    return -1;
+  }
+  const uint8_t ie_len = *curPtr++;
+  *cur = curPtr + ie_len;
+  if (ie_len != SESSION_AMBR_CONTENTS_LEN) {
+    /* A syntactically incorrect optional IE is treated as not present (TS 24.501 §7.7.1) */
+    LOG_W(NAS,
+          "PDU SESSION MODIFICATION COMMAND - Session-AMBR of length %u instead of %d ignored\n",
+          ie_len,
+          SESSION_AMBR_CONTENTS_LEN);
+    return 0;
+  }
+  if (psmc_msg->sess_ambr_present) {
+    LOG_W(NAS, "PDU SESSION MODIFICATION COMMAND - repeated Session-AMBR ignored (TS 24.501 7.6.3)\n");
+    return 0;
+  }
+  session_ambr_t *ambr = &psmc_msg->sess_ambr;
+  ambr->length = ie_len;
+  ambr->unit_dl = curPtr[0];
+  ambr->sess_dl = (curPtr[1] << 8) | curPtr[2];
+  ambr->unit_ul = curPtr[3];
+  ambr->sess_ul = (curPtr[4] << 8) | curPtr[5];
+  psmc_msg->sess_ambr_present = true;
+  LOG_I(NAS,
+        "Received PDU Session Modification Command, Session-AMBR: DL unit=%d rate=%d, UL unit=%d rate=%d\n",
+        ambr->unit_dl,
+        ambr->sess_dl,
+        ambr->unit_ul,
+        ambr->sess_ul);
+  return 0;
+}
 
 /**
  * @brief Decode the QoS rules IE (9.11.4.13 of 3GPP TS 24.501) that starts after its IEI at *cur.
@@ -94,20 +138,8 @@ int decode_pdu_session_modification_command(pdu_session_modification_command_msg
         break;
 
       case IEI_MOD_SESSION_AMBR:
-        psmc_msg->sess_ambr.length = *curPtr++;
-        psmc_msg->sess_ambr.unit_dl = *curPtr++;
-        GET_SHORT(curPtr, psmc_msg->sess_ambr.sess_dl);
-        curPtr += sizeof(psmc_msg->sess_ambr.sess_dl);
-        psmc_msg->sess_ambr.unit_ul = *curPtr++;
-        GET_SHORT(curPtr, psmc_msg->sess_ambr.sess_ul);
-        curPtr += sizeof(psmc_msg->sess_ambr.sess_ul);
-        psmc_msg->sess_ambr_present = true;
-        LOG_I(NAS,
-              "Received PDU Session Modification Command, Session-AMBR: DL unit=%d rate=%d, UL unit=%d rate=%d\n",
-              psmc_msg->sess_ambr.unit_dl,
-              psmc_msg->sess_ambr.sess_dl,
-              psmc_msg->sess_ambr.unit_ul,
-              psmc_msg->sess_ambr.sess_ul);
+        if (decode_mod_session_ambr(psmc_msg, &curPtr, buffer + msg_length) < 0)
+          return -1;
         break;
 
       case IEI_MOD_RQ_TIMER_VALUE:

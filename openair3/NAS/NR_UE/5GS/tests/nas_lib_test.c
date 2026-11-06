@@ -710,6 +710,22 @@ static void test_pdu_session_modification_command(void)
   AssertFatal(decoded == sizeof(repeated) && msg_rep.qos_rules.num_rules == 1 && msg_rep.qos_rules.rule[0].id == 1
                   && msg_rep.qos_rules.length == 4,
               "repeated QoS rules IE\n");
+
+  // Session-AMBR (TS 24.501 §9.11.4.14): length 6, DL unit 6 rate 100, UL unit 6 rate 50; a repeated one is ignored
+  uint8_t ambr[] = {0x2a, 0x06, 0x06, 0x00, 0x64, 0x06, 0x00, 0x32, 0x2a, 0x06, 0x06, 0x00, 0x01, 0x06, 0x00, 0x01};
+  pdu_session_modification_command_msg_t msg_ambr = {0};
+  decoded = decode_pdu_session_modification_command(&msg_ambr, ambr, sizeof(ambr));
+  AssertFatal(decoded == sizeof(ambr) && msg_ambr.sess_ambr_present && msg_ambr.sess_ambr.unit_dl == 6
+                  && msg_ambr.sess_ambr.sess_dl == 100 && msg_ambr.sess_ambr.unit_ul == 6 && msg_ambr.sess_ambr.sess_ul == 50,
+              "Session-AMBR mismatch\n");
+  // A Session-AMBR of length 4 is ignored and the next IE decoded; one longer than the message is refused
+  uint8_t ambr_len4[] = {0x2a, 0x04, 0x06, 0x00, 0x64, 0x06, 0x59, 0x1a};
+  pdu_session_modification_command_msg_t msg_ambr4 = {0};
+  decoded = decode_pdu_session_modification_command(&msg_ambr4, ambr_len4, sizeof(ambr_len4));
+  AssertFatal(decoded == sizeof(ambr_len4) && !msg_ambr4.sess_ambr_present && msg_ambr4.cause_present && msg_ambr4.cause == 0x1a,
+              "Session-AMBR of length 4 not ignored\n");
+  pdu_session_modification_command_msg_t msg_ambr_trunc = {0};
+  AssertFatal(decode_pdu_session_modification_command(&msg_ambr_trunc, ambr, 5) < 0, "truncated Session-AMBR accepted\n");
 }
 
 int main()

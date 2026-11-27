@@ -2931,7 +2931,9 @@ static int collect_ul_candidates(gNB_MAC_INST *mac,
     const int max_mcs_table = (current_BWP->mcs_table == 0 || current_BWP->mcs_table == 2) ? 28 : 27;
     const int max_mcs = min(cell->ul_bler.max_mcs, max_mcs_table);
     int ul_ri = sched_ctrl->srs_feedback.ul_ri;
-    olla_update(&cell->ul_bler, NULL, &sched_ctrl->ul_olla_stats, frame, current_BWP->mcs_table, ul_ri + 1);
+    // the base of the link adaptation is the measured PUSCH SNR, which the power control moves after the attach
+    int pusch_snrx10 = sched_ctrl->pusch_pc.avg_snr * 10;
+    olla_update(&cell->ul_bler, &pusch_snrx10, &sched_ctrl->ul_olla_stats, frame, current_BWP->mcs_table, ul_ri + 1);
 
     cand.is_retx = false;
     if (!aperiodic_srs_scheduled) {

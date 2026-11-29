@@ -33,6 +33,8 @@
 #undef NRLB_CC1
 #undef NRLB_CC
 
+#include <string.h>
+
 #define NRLB_CC1(a, b) a##b
 #define NRLB_CC(a, b) NRLB_CC1(a, b)
 
@@ -191,6 +193,16 @@ static inline void NRLB_NAME(nrlbw_load)(const c16_t *p, NRLB_VI *re, NRLB_VI *i
 #endif
 }
 
+// Store the 6 int16 LLRs of one 64QAM RE (lanes 0..5 of v) at o. The LLR buffer may be only 2-byte
+// aligned (12 bytes per RE), so write through memcpy instead of vector or int32 pointer casts.
+static inline void NRLB_NAME(nrlbw_store6)(int16_t *o, simde__m128i v)
+{
+  const int64_t lo = simde_mm_cvtsi128_si64(v);
+  const int32_t hi = simde_mm_extract_epi32(v, 2);
+  memcpy(o, &lo, sizeof(lo));
+  memcpy(o + 4, &hi, sizeof(hi));
+}
+
 // store Qm LLR vectors (res[Qm], N REs across the lanes) to stream0_out[(re+r)*Qm + p].
 static inline void NRLB_NAME(nrlbw_store_llr)(int16_t *stream0_out, uint32_t re, const NRLB_VI *res, int Qm)
 {
@@ -232,8 +244,7 @@ static inline void NRLB_NAME(nrlbw_store_llr)(int16_t *stream0_out, uint32_t re,
       if (Qm == 8)
         simde_mm_storeu_si128((simde__m128i *)o, cc[L]);
       else {
-        simde_mm_storel_epi64((simde__m128i *)o, cc[L]);
-        *(int32_t *)(o + 4) = simde_mm_extract_epi32(cc[L], 2);
+        NRLB_NAME(nrlbw_store6)(o, cc[L]);
       }
     }
   }
@@ -267,10 +278,8 @@ static inline void NRLB_NAME(nrlbw_store_llr)(int16_t *stream0_out, uint32_t re,
       simde_mm_storeu_si128((simde__m128i *)o0, lo);
       simde_mm_storeu_si128((simde__m128i *)o8, hi);
     } else {
-      simde_mm_storel_epi64((simde__m128i *)o0, lo);
-      *(int32_t *)(o0 + 4) = simde_mm_extract_epi32(lo, 2);
-      simde_mm_storel_epi64((simde__m128i *)o8, hi);
-      *(int32_t *)(o8 + 4) = simde_mm_extract_epi32(hi, 2);
+      NRLB_NAME(nrlbw_store6)(o0, lo);
+      NRLB_NAME(nrlbw_store6)(o8, hi);
     }
   }
 #else
@@ -302,8 +311,7 @@ static inline void NRLB_NAME(nrlbw_store_llr)(int16_t *stream0_out, uint32_t re,
     if (Qm == 8)
       simde_mm_storeu_si128((simde__m128i *)o, c[j]);
     else {
-      simde_mm_storel_epi64((simde__m128i *)o, c[j]);
-      *(int32_t *)(o + 4) = simde_mm_extract_epi32(c[j], 2);
+      NRLB_NAME(nrlbw_store6)(o, c[j]);
     }
   }
 #endif

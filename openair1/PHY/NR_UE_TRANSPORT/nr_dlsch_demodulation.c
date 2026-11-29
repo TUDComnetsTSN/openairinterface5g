@@ -527,7 +527,7 @@ static void nr_dlsch_mmse(uint32_t pdsch_buf_size_max,
 
   // H^H H (scaled by 1/2^shift) = the nl x nl Gram already computed by the channel compensation:
   // rho[i * nl + j] = Sum_rx conj(ch_i) * ch_j. conjH_H[ctx][rtx] = conj(ch_rtx) * ch_ctx = rho[rtx * nl + ctx].
-  c16_t conjH_H_elements_data[nl][nl][12 * nb_rb_0];
+  c16_t conjH_H_elements_data[nl][nl][12 * nb_rb_0] __attribute__((aligned(32)));
   memset(conjH_H_elements_data, 0, sizeof(conjH_H_elements_data));
   c16_t *conjH_H_elements[nl][nl];
   for (int rtx = 0; rtx < nl; rtx++)

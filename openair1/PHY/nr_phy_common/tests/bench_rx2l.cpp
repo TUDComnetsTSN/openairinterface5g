@@ -33,7 +33,8 @@ uint8_t nr_compute_MMSE_llr(c16_t **,
                             c16_t *,
                             c16_t *,
                             c16_t *,
-                            int16_t **);
+                            int16_t **,
+                            bool);
 }
 #include "common/utils/LOG/log.h"
 #include "openair1/PHY/TOOLS/phy_test_tools.hpp"
@@ -94,7 +95,8 @@ int main(int argc, char **argv)
                               r01.data(),
                               r10.data(),
                               r11.data(),
-                              llr);
+                              llr,
+                              false);
         else
           nr_compute_ML_llr(w0.data(),
                             w1.data(),

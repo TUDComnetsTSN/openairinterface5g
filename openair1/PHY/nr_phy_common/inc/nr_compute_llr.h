@@ -205,6 +205,8 @@ void nr_compute_ML_llr(c16_t *rxdataF_comp0,
                        int lbest); // 64/256QAM: 1 = reduced-search L-best, 0 = full max-log ML
 
 #ifndef __cplusplus
+// per_symbol_scale: normalize once per symbol (LLRs keep the per-RE reliability) instead of per group
+// of 4 REs (every group at the same LLR level). The UE uses per-symbol, the gNB per-group.
 // Fused 2-layer linear MMSE + scalar LLR (L=1): Gram-fed per-RE equalization (file-local
 // nr_mmse_2layers, this is its only entry point) + per-layer nr_compute_llr. UE: symbol=0 + pre-offset rxdataF_comp; gNB: symbol
 // offset applied internally.
@@ -227,7 +229,8 @@ uint8_t nr_compute_MMSE_llr(c16_t **rxdataF_comp,
                             c16_t *rho01,
                             c16_t *rho10,
                             c16_t *rho11,
-                            int16_t **llr);
+                            int16_t **llr,
+                            bool per_symbol_scale);
 #else
 uint8_t nr_compute_MMSE_llr(c16_t **rxdataF_comp,
                             uint32_t buffer_length,
@@ -248,7 +251,8 @@ uint8_t nr_compute_MMSE_llr(c16_t **rxdataF_comp,
                             c16_t *rho01,
                             c16_t *rho10,
                             c16_t *rho11,
-                            int16_t **llr);
+                            int16_t **llr,
+                            bool per_symbol_scale);
 #endif
 
 #endif /* __NR_COMPUTE_LLR__H__ */

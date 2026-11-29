@@ -281,7 +281,8 @@ static void inner_rx(PHY_VARS_gNB *gNB,
                           rho[0][1],
                           rho[1][0],
                           rho[1][1],
-                          llr);
+                          llr,
+                          false);
     }
   }
   if (nb_layer != 2) // 2-layer 256QAM MMSE is now handled inside nr_compute_MMSE_llr above

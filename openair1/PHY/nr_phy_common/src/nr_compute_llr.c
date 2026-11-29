@@ -4036,11 +4036,19 @@ static void nr_det_HhH(c16_t *after_mf_00, // a
   }
 }
 
-static simde__m128i nr_comp_muli_sum(simde__m128i input_x,
-                                     simde__m128i input_y,
-                                     simde__m128i input_w,
-                                     simde__m128i input_z,
-                                     simde__m128i det)
+// Shift that brings the mean of 4 determinants to 2^8: the per-group normalization of nr_mmse_2layers.
+static inline int nr_mmse_det_shift(simde__m128i det)
+{
+  uint64_t sum_det = 0;
+  for (int k = 0; k < 4; k++) {
+    sum_det += (((uint32_t *)&det)[k]);
+  }
+  // Add bias to reduce rounding error
+  sum_det = (sum_det + 2) >> 2;
+  return log2_approx(sum_det) - 8;
+}
+
+static simde__m128i nr_comp_muli_sum(simde__m128i input_x, simde__m128i input_y, simde__m128i input_w, simde__m128i input_z, int b)
 {
   // complex multiplication (x_re + jx_im)*(y_re + jy_im) = (x_re*y_re - x_im*y_im) + j(x_im*y_re + x_re*y_im)
   // complex multiplication (w_re + jw_im)*(z_re + jz_im) = (w_re*z_re - w_im*z_im) + j(w_im*z_re + w_re*z_im)
@@ -4056,15 +4064,7 @@ static simde__m128i nr_comp_muli_sum(simde__m128i input_x,
 
   // print_ints("rx_re:",(int32_t*)&xy_re_128[0]);
   // print_ints("rx_Img:",(int32_t*)&xy_im_128[0]);
-  // divide by matrix det and convert back to Q15 before packing
-  uint64_t sum_det = 0;
-  for (int k = 0; k < 4; k++) {
-    sum_det += (((uint32_t *)&det)[k]);
-  }
-  // Add bias to reduce rounding error
-  sum_det = (sum_det + 2) >> 2;
-
-  int b = log2_approx(sum_det) - 8;
+  // divide by matrix det (by 2^b, see nr_mmse_det_shift) and convert back to Q15 before packing
   if (b > 0) {
     xy_re_128 = simde_mm_srai_epi32(xy_re_128, b);
     xy_im_128 = simde_mm_srai_epi32(xy_im_128, b);
@@ -4100,7 +4100,8 @@ static uint8_t nr_mmse_2layers(c16_t **rxdataF_comp,
                                c16_t *rho00,
                                c16_t *rho01,
                                c16_t *rho10,
-                               c16_t *rho11)
+                               c16_t *rho11,
+                               bool per_symbol_scale)
 {
   uint32_t nb_rb_0 = length / 12 + ((length % 12) ? 1 : 0);
 
@@ -4192,17 +4193,24 @@ static uint8_t nr_mmse_2layers(c16_t **rxdataF_comp,
     ch_mag128c_1 = (simde__m128i *)ch_magc[1];
   }
 
+  // Normalization by 2^-b of the equalized output and of ch_mag. Per group of 4 REs (default), every
+  // group gets the same LLR level, so the reliability across frequency is lost; with
+  // per_symbol_scale, one b from the mean determinant of the symbol keeps the LLRs proportional to
+  // the per-RE det (the post-equalization SNR). The mean det maps to 2^10 (two bits above the
+  // per-group 2^8: the per-RE values spread around the mean, and the cooler scale costs ~0.1 of
+  // first-round BLER in nr_dlsim 2x2 MCS 25; 2^11 starts to hurt the retransmissions).
+  int b_sym = 0;
+  if (per_symbol_scale) {
+    uint64_t sum_det = 0;
+    for (int k = 0; k < length; k++)
+      sum_det += determ_fin[k];
+    b_sym = log2_approx(length > 0 ? sum_det / length : 0) - 10;
+  }
+
   for (int rb = 0; rb < 3 * nb_rb_0; rb++) {
+    const int b = per_symbol_scale ? b_sym : nr_mmse_det_shift(determ_fin_128[0]);
     // Magnitude computation
     if (mod_order > 2) {
-      uint64_t sum_det = 0;
-      for (int k = 0; k < 4; k++) {
-        sum_det += (((uint32_t *)&determ_fin_128[0])[k]);
-      }
-      // Add bias to reduce rounding error
-      sum_det = (sum_det + 2) >> 2;
-
-      int b = log2_approx(sum_det) - 8;
       if (b > 0) {
         mmtmpD2 = simde_mm_srai_epi32(determ_fin_128[0], b);
       } else {
@@ -4239,10 +4247,10 @@ static uint8_t nr_mmse_2layers(c16_t **rxdataF_comp,
     // rxdataF_zf128_0 = rxdataF_comp128_0*d - b*rxdataF_comp128_1
     // rxdataF_zf128_1 = rxdataF_comp128_1*a - c*rxdataF_comp128_0
     // printf("layer_1 \n");
-    mmtmpD0 = nr_comp_muli_sum(rxdataF_comp128_0[0], after_mf_d_128[0], rxdataF_comp128_1[0], after_mf_b_128[0], determ_fin_128[0]);
+    mmtmpD0 = nr_comp_muli_sum(rxdataF_comp128_0[0], after_mf_d_128[0], rxdataF_comp128_1[0], after_mf_b_128[0], b);
 
     // printf("layer_2 \n");
-    mmtmpD1 = nr_comp_muli_sum(rxdataF_comp128_1[0], after_mf_a_128[0], rxdataF_comp128_0[0], after_mf_c_128[0], determ_fin_128[0]);
+    mmtmpD1 = nr_comp_muli_sum(rxdataF_comp128_1[0], after_mf_a_128[0], rxdataF_comp128_0[0], after_mf_c_128[0], b);
 
     rxdataF_comp128_0[0] = mmtmpD0;
     rxdataF_comp128_1[0] = mmtmpD1;
@@ -4292,7 +4300,8 @@ uint8_t nr_compute_MMSE_llr(c16_t **rxdataF_comp,
                             c16_t *rho01,
                             c16_t *rho10,
                             c16_t *rho11,
-                            int16_t **llr)
+                            int16_t **llr,
+                            bool per_symbol_scale)
 {
   const uint8_t ret = nr_mmse_2layers(rxdataF_comp,
                                       buffer_length,
@@ -4312,7 +4321,8 @@ uint8_t nr_compute_MMSE_llr(c16_t **rxdataF_comp,
                                       rho00,
                                       rho01,
                                       rho10,
-                                      rho11);
+                                      rho11,
+                                      per_symbol_scale);
   for (int l = 0; l < nb_layers; l++)
     nr_compute_llr(&rxdataF_comp[l][symbol * buffer_length], ch_mag[l], ch_magb[l], ch_magc[l], llr[l], length, symbol, mod_order);
   return ret;

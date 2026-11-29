@@ -1039,7 +1039,8 @@ uint32_t nr_rx_pdsch(PHY_VARS_NR_UE *ue,
                         rho_dl[1],
                         rho_dl[nl],
                         rho_dl[nl + 1],
-                        p_symllr);
+                        p_symllr,
+                        true); // per-symbol scale: keep the per-RE reliability in the LLRs
     stop_meas_nr_ue_phy(ue, DLSCH_LLR_STATS);
     start_meas_nr_ue_phy(ue, DLSCH_LAYER_DEMAPPING);
     nr_layer_demapping(2, qamModOrder, nb_re_pdsch, p_symllr, llr);

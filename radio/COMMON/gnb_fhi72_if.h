@@ -5,6 +5,7 @@
 #ifndef GNB_FHI72_IF_H
 #define GNB_FHI72_IF_H
 
+#include <stdbool.h>
 #include "common/utils/time_meas.h" // time_stats_t
 #include "radio/COMMON/common_lib.h" // duplex_mode_t
 #include "common/utils/threadPool/thread-pool.h" // tpool_t
@@ -52,6 +53,10 @@ typedef struct split7_config {
   int prach_freq_start;
   /*! PRACH sequence offset in the PRACH PRBs, in int16 (2 per subcarrier): 2 * k_bar of TS 38.211 Table 6.3.3.2-1 */
   int prach_kbar;
+  /*! whether the gNB schedules SRS (do_SRS other than "none") */
+  bool do_srs;
+  /*! symbols on which the gNB may schedule SRS, bit l: symbol l */
+  uint16_t srs_symb_mask;
   /*! the TDD period length, if TDD indicated */
   int n_tdd_period;
   /*! TDD frame structure, if TDD indicated */

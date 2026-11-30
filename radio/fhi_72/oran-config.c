@@ -834,8 +834,9 @@ static bool set_fh_srs_config(void *mplane_api,
                               int nsrs,
                               struct xran_srs_config *srs_config)
 {
-  /* deprecated */
-  srs_config->symbMask = 0;
+  /**< SRS symbol mask, for O-RU emulation (CAT B) in xran;
+   * but also needed for the SRS C-plane -> see oran_allocate_buffers() */
+  srs_config->symbMask = s7cfg->srs_symb_mask;
   /**< SRS slot within TDD period (special slot), for O-RU emulation */
   srs_config->slot = 0;
   /**< tti offset to delay the transmission of NDM SRS UP, for O-RU emulation */
@@ -1075,7 +1076,11 @@ static bool set_fh_config(void *mplane_api, int ru_idx, int num_rus, enum xran_c
     return false;
 
   fh_config->enableCP = 1; // enable C-plane
-  fh_config->srsEnable = fh_config->nAntElmTRx > 0; // enable SRS; can be used for XRAN_CATEGORY_A and XRAN_CATEGORY_B
+  /* enable SRS (XRAN_CATEGORY_A and XRAN_CATEGORY_B): SRS eAxC IDs (buffers, C-plane, U-plane) only if configured and
+     the gNB schedules SRS */
+  if (fh_config->nAntElmTRx > 0 && !s7cfg->do_srs)
+    printf("SRS eAxC: %s = %u ignored, the gNB schedules no SRS\n", ORAN_SRS_CONFIG_NUM_ANT_ELEM, fh_config->nAntElmTRx);
+  fh_config->srsEnable = fh_config->nAntElmTRx > 0 && s7cfg->do_srs;
   fh_config->srsEnableCp = fh_config->srsEnable; // enable SRS C-plane
   fh_config->SrsDelaySym = 0; // enable static SRS configuration (when srsEnableCp = 0)
   fh_config->puschMaskEnable = 0; // enable PUSCH mask; only used if id = O_RU

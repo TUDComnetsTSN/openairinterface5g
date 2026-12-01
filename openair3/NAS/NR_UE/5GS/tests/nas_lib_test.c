@@ -857,13 +857,12 @@ static void test_manage_port_command(void)
   uint8_t mod_cmd_empty[] = {0x74, 0x00, 0x00};
   decoded = decode_pdu_session_modification_command(&psmc_empty, mod_cmd_empty, sizeof(mod_cmd_empty));
   AssertFatal(decoded == sizeof(mod_cmd_empty) && !psmc_empty.pmic_present, "empty PMIC not treated as absent\n");
-  // A PMIC longer than the message is treated as not present, the IEs before it are kept (TS 24.501 §7.7.1)
+  // A PMIC longer than the message is refused, as a truncated QoS rules IE or Session-AMBR is
   uint8_t mod_cmd_trunc[2 + 3 + sizeof(command) - 1] = {0x59, 0x1a, 0x74, 0x00, 0x3a};
   memcpy(&mod_cmd_trunc[5], command, sizeof(command) - 1);
   pdu_session_modification_command_msg_t psmc_trunc = {0};
   decoded = decode_pdu_session_modification_command(&psmc_trunc, mod_cmd_trunc, sizeof(mod_cmd_trunc));
-  AssertFatal(decoded == sizeof(mod_cmd_trunc) && !psmc_trunc.pmic_present && psmc_trunc.cause_present && psmc_trunc.cause == 0x1a,
-              "truncated PMIC not treated as absent\n");
+  AssertFatal(decoded < 0 && !psmc_trunc.pmic_present, "truncated PMIC accepted\n");
   free_pdu_session_modification_command(&psmc_trunc);
   // A repeated IE: only the first counts, and decoding advances by each IE's own length (TS 24.501 §7.6.3)
   uint8_t mod_cmd_rep[] = {0x7b, 0x00, 0x01, 0xaa, 0x7b, 0x00, 0x02, 0xbb, 0xcc, 0x59, 0x1a};
@@ -968,6 +967,54 @@ static void test_manage_port_command(void)
   free(nas);
 }
 
+/** @brief Test PDU SESSION MODIFICATION COMMAND decoding (TS 24.501 §8.3.9) of IEs whose lengths do not fit */
+static void test_pdu_session_modification_command(void)
+{
+  // QoS rules IE with one "delete existing QoS rule" (QRI 1, length 1, operation code 010), then 5GSM cause
+  uint8_t rules[] = {0x7a, 0x00, 0x04, 0x01, 0x00, 0x01, 0x40, 0x59, 0x1a};
+  pdu_session_modification_command_msg_t msg = {0};
+  int decoded = decode_pdu_session_modification_command(&msg, rules, sizeof(rules));
+  AssertFatal(decoded == sizeof(rules), "decode_pdu_session_modification_command() failed: %d\n", decoded);
+  AssertFatal(msg.qos_rules_present && msg.qos_rules.num_rules == 1 && msg.qos_rules.rule[0].id == 1
+                  && msg.qos_rules.rule[0].oc == ROC_DELETE_QOS_RULE && msg.cause_present && msg.cause == 0x1a,
+              "test_pdu_session_modification_command() failed: QoS rules or cause mismatch\n");
+
+  // A QoS rule of length 0xFFFF in a 4-octet IE: the IE is ignored (TS 24.501 §7.7.1), decoding resumes after it
+  uint8_t long_rule[] = {0x7a, 0x00, 0x04, 0x01, 0xff, 0xff, 0x40, 0x59, 0x1a};
+  pdu_session_modification_command_msg_t msg_long = {0};
+  decoded = decode_pdu_session_modification_command(&msg_long, long_rule, sizeof(long_rule));
+  AssertFatal(decoded == sizeof(long_rule) && !msg_long.qos_rules_present && msg_long.cause_present && msg_long.cause == 0x1a,
+              "QoS rule longer than its IE not ignored\n");
+
+  // A QoS rules IE longer than the message is refused
+  pdu_session_modification_command_msg_t msg_trunc = {0};
+  AssertFatal(decode_pdu_session_modification_command(&msg_trunc, rules, 6) < 0, "truncated QoS rules IE accepted\n");
+
+  // A repeated QoS rules IE: only the first is decoded (TS 24.501 §7.6.3)
+  uint8_t repeated[] = {0x7a, 0x00, 0x04, 0x01, 0x00, 0x01, 0x40, 0x7a, 0x00, 0x04, 0x02, 0x00, 0x01, 0x40};
+  pdu_session_modification_command_msg_t msg_rep = {0};
+  decoded = decode_pdu_session_modification_command(&msg_rep, repeated, sizeof(repeated));
+  AssertFatal(decoded == sizeof(repeated) && msg_rep.qos_rules.num_rules == 1 && msg_rep.qos_rules.rule[0].id == 1
+                  && msg_rep.qos_rules.length == 4,
+              "repeated QoS rules IE\n");
+
+  // Session-AMBR (TS 24.501 §9.11.4.14): length 6, DL unit 6 rate 100, UL unit 6 rate 50; a repeated one is ignored
+  uint8_t ambr[] = {0x2a, 0x06, 0x06, 0x00, 0x64, 0x06, 0x00, 0x32, 0x2a, 0x06, 0x06, 0x00, 0x01, 0x06, 0x00, 0x01};
+  pdu_session_modification_command_msg_t msg_ambr = {0};
+  decoded = decode_pdu_session_modification_command(&msg_ambr, ambr, sizeof(ambr));
+  AssertFatal(decoded == sizeof(ambr) && msg_ambr.sess_ambr_present && msg_ambr.sess_ambr.unit_dl == 6
+                  && msg_ambr.sess_ambr.sess_dl == 100 && msg_ambr.sess_ambr.unit_ul == 6 && msg_ambr.sess_ambr.sess_ul == 50,
+              "Session-AMBR mismatch\n");
+  // A Session-AMBR of length 4 is ignored and the next IE decoded; one longer than the message is refused
+  uint8_t ambr_len4[] = {0x2a, 0x04, 0x06, 0x00, 0x64, 0x06, 0x59, 0x1a};
+  pdu_session_modification_command_msg_t msg_ambr4 = {0};
+  decoded = decode_pdu_session_modification_command(&msg_ambr4, ambr_len4, sizeof(ambr_len4));
+  AssertFatal(decoded == sizeof(ambr_len4) && !msg_ambr4.sess_ambr_present && msg_ambr4.cause_present && msg_ambr4.cause == 0x1a,
+              "Session-AMBR of length 4 not ignored\n");
+  pdu_session_modification_command_msg_t msg_ambr_trunc = {0};
+  AssertFatal(decode_pdu_session_modification_command(&msg_ambr_trunc, ambr, 5) < 0, "truncated Session-AMBR accepted\n");
+}
+
 int main()
 {
   // Initialize logging system
@@ -986,5 +1033,6 @@ int main()
   test_msg_headers();
   test_configuration_update_command();
   test_manage_port_command();
+  test_pdu_session_modification_command();
   return 0;
 }

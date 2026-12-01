@@ -2086,6 +2086,11 @@ static void handle_pdu_session_modification_command(nr_ue_nas_t *nas, uint8_t *p
     return;
   }
   size += decoded;
+  /* Ignore an unassigned or reserved PSI: it indexes arrays of MAX_NUM_PSI (TS 24.501 §7.3.2 a)) */
+  if (sm_header.pdu_session_id == 0 || sm_header.pdu_session_id >= MAX_NUM_PSI) {
+    LOG_W(NAS, "PDU Session Modification Command with PDU session ID %d ignored (TS 24.501 7.3.2)\n", sm_header.pdu_session_id);
+    return;
+  }
 
   // decode PDU Session Modification Command
   if (iei_len < decoded || size + (iei_len - decoded) > msg_length) {
